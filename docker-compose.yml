@@ -1,0 +1,120 @@
+name: invoice-processing
+
+# Configuración compartida por el servidor web y los futures workers.
+x-app: &app-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: invoice-processing/app:8.4.14-local
+  # Ejecutar con el UID/GID del host para poder escribir en volúmenes bind mount.
+  user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+  working_dir: /var/www/html
+  volumes:
+    - .:/var/www/html
+  env_file:
+    - .env
+  environment:
+    DB_HOST: mysql
+    REDIS_HOST: redis
+  depends_on:
+    mysql:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  networks:
+    - web
+    - data
+
+services:
+  nginx:
+    image: nginx:1.27.4-alpine
+    container_name: invoices-nginx
+    ports:
+      - "${HTTP_PORT:-8000}:80"
+    volumes:
+      - ./public:/var/www/html/public:ro
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - web
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  app:
+    <<: *app-common
+    container_name: invoices-app
+    healthcheck:
+      test: ["CMD", "php", "artisan", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # Los workers se activan sólo cuando se necesitan:
+  #   docker compose --profile workers up -d
+  worker:
+    <<: *app-common
+    container_name: invoices-worker
+    profiles: ["workers"]
+    command: php artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.4.4
+    container_name: invoices-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Defina MYSQL_ROOT_PASSWORD en .env}
+      MYSQL_DATABASE: ${DB_DATABASE:-invoice_processing}
+      MYSQL_USER: ${DB_USERNAME:-invoice_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD en .env}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    # Sin publicación de puertos: sólo alcanzable desde la red interna "data".
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --no-defaults -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1' >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.2-alpine3.21
+    container_name: invoices-redis
+    # AOF + RDB: persistencia ante reinicios y pérdida del contenedor.
+    command: redis-server --appendonly yes --appendfsync everysec --save 900 1 --dir /data
+    volumes:
+      - redis_data:/data
+    # Sin publicación de puertos: sólo alcanzable desde la red interna "data".
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+networks:
+  web:
+    driver: bridge
+  data:
+    driver: bridge
+    # MySQL y Redis no tienen salida a redes externas.
+    internal: true
+
+volumes:
+  mysql_data:
+  redis_data:
