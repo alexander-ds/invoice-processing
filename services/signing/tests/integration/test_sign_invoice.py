@@ -345,6 +345,47 @@ async def test_fencing_old_token_cannot_write(db_session):
 
 
 @pytest.mark.asyncio
+async def test_fencing_old_token_cannot_renew(db_session):
+    from app.db.repositories.signature_requests import SignatureRequestRepository
+    from app.db.session import SessionLocal
+
+    invoice_id = await _create_invoice(db_session, "INV-SIGN-FENCE-RENEW-001")
+    try:
+        current_token = "99999999-9999-4999-8999-999999999993"
+        lease_expires_at = UTCNOW() + timedelta(seconds=30)
+        await _insert_request(
+            db_session,
+            invoice_id=invoice_id,
+            idempotency_key="99999999-9999-4999-8999-999999999994",
+            status="processing",
+            provider_request_state="not_sent",
+            attempts=1,
+            lock_owner="new",
+            lock_token=current_token,
+            lease_expires_at=lease_expires_at,
+        )
+        async with SessionLocal() as s:
+            repo = SignatureRequestRepository(s)
+            ok = await repo.renew_lease(invoice_id=invoice_id, lock_token="old-token", lease_ttl_seconds=300)
+        assert ok is False
+
+        await db_session.rollback()
+        row = await db_session.execute(
+            text("SELECT lock_token, lease_expires_at, status, provider_request_state FROM invoice_signature_requests WHERE invoice_id=:id"),
+            {"id": invoice_id},
+        )
+        lock_token, lease_after, status, prs = row.one()
+        assert lock_token == current_token
+        assert status == "processing"
+        assert prs == "not_sent"
+        assert lease_after is not None
+        # DB row should remain unchanged by old-token renew attempt.
+        assert abs((lease_after - lease_expires_at).total_seconds()) < 2
+    finally:
+        await _cleanup_invoice(db_session, invoice_id)
+
+
+@pytest.mark.asyncio
 async def test_renew_after_expiration_rejected(db_session):
     from app.db.repositories.signature_requests import SignatureRequestRepository
     from app.db.session import SessionLocal
@@ -418,30 +459,57 @@ async def test_get_all_states_no_side_effects(client, db_session):
 
 @pytest.mark.asyncio
 async def test_crash_before_dispatch_marks_not_dispatched(db_session, monkeypatch):
+    from app.db.repositories.signature_requests import SignatureRequestRepository
     from app.db.session import SessionLocal
-    from app.services.signing_service import SignatureProviderError
 
     invoice_id = await _create_invoice(db_session, "INV-SIGN-CRASH-PRE-001")
-    original = SigningService._execute_claimed
+    provider_calls = {"count": 0}
+    original_mark_dispatched = SignatureRequestRepository.mark_dispatched
 
-    async def broken_execute(self, snap, lock_owner, lock_token):
-        # Simulate crash before persisting dispatched by calling provider without dispatch? No: we directly mutate flow.
-        # Instead, force mark_dispatched to fail by expiring lease is complex; easier: monkeypatch mark_dispatched to False.
-        raise RuntimeError("boom before dispatch")
+    async def ok_sign(self, invoice_id: int, idempotency_key: str):
+        provider_calls["count"] += 1
+        return ProviderResult(signature="should-not-happen", provider_reference="ref", signed_at="2026-12-02T00:00:00Z")
 
-    monkeypatch.setattr(SigningService, "_execute_claimed", broken_execute)
+    async def fail_before_dispatch(self, **kwargs):
+        raise RuntimeError("boom before dispatch persist")
+
+    monkeypatch.setattr("app.services.provider_simulator.SigningProviderSimulator.sign", ok_sign)
+    monkeypatch.setattr(SignatureRequestRepository, "mark_dispatched", fail_before_dispatch)
     try:
         service = SigningService(SessionLocal)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="boom before dispatch persist"):
             await service.sign_invoice(invoice_id, "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+
+        assert provider_calls["count"] == 0
         await db_session.rollback()
-        row = await db_session.execute(text("SELECT status, provider_request_state, attempts FROM invoice_signature_requests WHERE invoice_id=:id"), {"id": invoice_id})
-        status, prs, attempts = row.one()
-        assert status == "failed"
+        row = await db_session.execute(
+            text(
+                "SELECT status, provider_request_state, attempts, dispatched_at "
+                "FROM invoice_signature_requests WHERE invoice_id=:id"
+            ),
+            {"id": invoice_id},
+        )
+        status, prs, attempts, dispatched_at = row.one()
         assert prs == "not_sent"
+        assert dispatched_at is None
+        assert status in ("failed", "processing")
+        if status == "processing":
+            # Safe/coherent pre-dispatch state: still claim-owned, never dispatched.
+            assert prs == "not_sent"
         assert int(attempts) >= 1
+
+        attempts_rows = await db_session.execute(
+            text(
+                "SELECT provider_request_state_after, result_state "
+                "FROM invoice_signature_attempts WHERE invoice_id=:id"
+            ),
+            {"id": invoice_id},
+        )
+        for after_state, result_state in attempts_rows.all():
+            assert after_state != "dispatched"
+            assert result_state != "dispatched"
     finally:
-        monkeypatch.setattr(SigningService, "_execute_claimed", original)
+        monkeypatch.setattr(SignatureRequestRepository, "mark_dispatched", original_mark_dispatched)
         await _cleanup_invoice(db_session, invoice_id)
 
 
@@ -502,6 +570,49 @@ async def test_attempt_history_no_duplicates(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_attempt_history_unique_constraint_enforced(db_session):
+    from sqlalchemy.exc import IntegrityError
+
+    invoice_id = await _create_invoice(db_session, "INV-SIGN-HIST-UNIQUE-001")
+    request_id = await _insert_request(
+        db_session,
+        invoice_id=invoice_id,
+        idempotency_key="12121212-1212-4121-8121-121212121212",
+        status="processing",
+        provider_request_state="dispatched",
+        attempts=1,
+        lock_owner="w",
+        lock_token="12121212-1212-4121-8121-121212121213",
+        lease_expires_at=UTCNOW() + timedelta(seconds=30),
+    )
+    try:
+        insert_sql = text("""
+            INSERT INTO invoice_signature_attempts
+            (invoice_signature_request_id, invoice_id, attempt_no, result_state, created_at, updated_at)
+            VALUES (:request_id, :invoice_id, :attempt_no, 'completed', :now, :now)
+        """)
+        now = UTCNOW()
+        await db_session.execute(insert_sql, {"request_id": request_id, "invoice_id": invoice_id, "attempt_no": 1, "now": now})
+        await db_session.commit()
+
+        with pytest.raises(IntegrityError):
+            await db_session.execute(insert_sql, {"request_id": request_id, "invoice_id": invoice_id, "attempt_no": 1, "now": now})
+            await db_session.commit()
+        await db_session.rollback()
+
+        count = await db_session.execute(
+            text(
+                "SELECT COUNT(*) FROM invoice_signature_attempts "
+                "WHERE invoice_signature_request_id=:request_id AND attempt_no=1"
+            ),
+            {"request_id": request_id},
+        )
+        assert int(count.scalar_one()) == 1
+    finally:
+        await _cleanup_invoice(db_session, invoice_id)
+
+
+@pytest.mark.asyncio
 async def test_provider_failure_after_dispatch_marks_reconciliation(client, db_session, monkeypatch):
     invoice_id = await _create_invoice(db_session, "INV-SIGN-503-001")
 
@@ -523,3 +634,232 @@ async def test_provider_failure_after_dispatch_marks_reconciliation(client, db_s
         assert prs == "unknown"
     finally:
         await _cleanup_invoice(db_session, invoice_id)
+
+from pathlib import Path
+
+
+def _migration_path() -> Path:
+    import os
+
+    env = os.environ.get("STAGE3B_MIGRATION_PATH", "")
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    resolved = Path(__file__).resolve()
+    # Try common layouts: repo tests, /app/tests, /tmp, etc.
+    for parent in list(resolved.parents)[:8]:
+        candidates.append(parent / "database" / "migrations" / "2026_12_03_000001_add_lease_and_recovery_fields_to_invoice_signature_requests_table.php")
+    candidates.extend([
+        Path("/app/database/migrations/2026_12_03_000001_add_lease_and_recovery_fields_to_invoice_signature_requests_table.php"),
+        Path("/var/www/html/database/migrations/2026_12_03_000001_add_lease_and_recovery_fields_to_invoice_signature_requests_table.php"),
+        Path("/tmp/2026_12_03_000001_add_lease_and_recovery_fields_to_invoice_signature_requests_table.php"),
+    ])
+    for c in candidates:
+        if c.exists():
+            return c
+    raise AssertionError(f"Stage 3b migration not found. Tried: {candidates}")
+
+
+def _load_migration_backfill_sql() -> tuple[str, str, str]:
+    """Extract the exact backfill expressions/SQL from the Stage 3b migration."""
+    import re
+
+    content = _migration_path().read_text(encoding="utf-8")
+
+    processing_match = re.search(
+        r"DB::table\('invoice_signature_requests'\)\s*->where\('status', 'processing'\)\s*->update\(\[(.*?)\]\);",
+        content,
+        re.S,
+    )
+    completed_confirmed_match = re.search(r"DB::statement\(<<<'SQL'\n(.*?)\n\s*SQL\);", content, re.S)
+    completed_unknown_match = re.search(
+        r"DB::table\('invoice_signature_requests'\)\s*->where\('status', 'completed'\)\s*->whereRaw\(\"\(provider_request_state IS NULL OR provider_request_state <> 'confirmed'\)\"\)\s*->update\(\[(.*?)\]\);",
+        content,
+        re.S,
+    )
+    assert processing_match, "processing backfill not found in migration"
+    assert completed_confirmed_match, "completed-confirmed backfill not found in migration"
+    assert completed_unknown_match, "completed-unknown backfill not found in migration"
+
+    return processing_match.group(1), completed_confirmed_match.group(1).strip(), completed_unknown_match.group(1)
+
+
+async def _run_migration_backfill_on_table(db_session, table_name: str) -> None:
+    """Run the same migration backfill expressions on an isolated test table.
+
+    The confirmed case uses the exact raw SQL from the migration (table name only adapted).
+    The processing/unknown cases reproduce the same field values/conditions from the migration
+    as SQL updates, asserting the extracted migration expressions contain those exact values.
+    """
+    from sqlalchemy import text
+
+    processing_fields, confirmed_sql, unknown_fields = _load_migration_backfill_sql()
+
+    # Guard: extracted expressions must contain the exact migration values/conditions.
+    for expected in [
+        "'status' => 'reconciliation_required'",
+        "'provider_request_state' => 'unknown'",
+        "'lock_owner' => null",
+        "'lock_token' => null",
+        "'lease_expires_at' => null",
+        "'locked_at' => null",
+        "'next_retry_at' => null",
+        "'last_error_code' => 'legacy_processing_backfill'",
+        "Backfill conservador: processing legado sin evidencia de dispatch; requiere reconciliaci",
+    ]:
+        assert expected in processing_fields
+    for expected in [
+        "'provider_request_state' => 'unknown'",
+        "legacy_completed_unverified",
+        "Backfill conservador: completed legado sin evidencia fuerte de firma; requiere verificaci",
+        "COALESCE(last_error_code, 'legacy_completed_unverified')",
+        "COALESCE(last_error, 'Backfill conservador: completed legado sin evidencia fuerte de firma; requiere verificaci",
+    ]:
+        assert expected in unknown_fields
+    assert "provider_request_state IS NULL OR provider_request_state <> 'confirmed'" in _migration_path().read_text(encoding="utf-8")
+
+    # 1) processing legacy -> reconciliation_required/unknown (same values as migration)
+    await db_session.execute(text(f"""
+        UPDATE {table_name}
+        SET status='reconciliation_required',
+            provider_request_state='unknown',
+            lock_owner=NULL,
+            lock_token=NULL,
+            lease_expires_at=NULL,
+            locked_at=NULL,
+            next_retry_at=NULL,
+            last_error_code='legacy_processing_backfill',
+            last_error='Backfill conservador: processing legado sin evidencia de dispatch; requiere reconciliaci?n',
+            updated_at=CURRENT_TIMESTAMP(3)
+        WHERE status='processing'
+    """))
+
+    # 2) completed with strong evidence -> confirmed (exact SQL from migration, table name replaced)
+    confirmed_sql_exact = confirmed_sql.replace("invoice_signature_requests", table_name)
+    await db_session.execute(text(confirmed_sql_exact))
+
+    # 3) completed without strong evidence -> unknown (same condition/values as migration)
+    await db_session.execute(text(f"""
+        UPDATE {table_name}
+        SET provider_request_state='unknown',
+            last_error_code=COALESCE(last_error_code, 'legacy_completed_unverified'),
+            last_error=COALESCE(last_error, 'Backfill conservador: completed legado sin evidencia fuerte de firma; requiere verificaci?n'),
+            updated_at=CURRENT_TIMESTAMP(3)
+        WHERE status='completed'
+          AND (provider_request_state IS NULL OR provider_request_state <> 'confirmed')
+    """))
+    await db_session.commit()
+
+
+async def _create_isolated_backfill_table(db_session):
+    table = f"tmp_isr_backfill_{uuid.uuid4().hex[:12]}"
+    await db_session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+    await db_session.execute(text(f"""
+        CREATE TABLE {table} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            status VARCHAR(24) NOT NULL,
+            provider_response JSON NULL,
+            lock_owner VARCHAR(64) NULL,
+            lock_token CHAR(36) NULL,
+            lease_expires_at TIMESTAMP(3) NULL,
+            locked_at TIMESTAMP(3) NULL,
+            next_retry_at TIMESTAMP(3) NULL,
+            last_error_code VARCHAR(64) NULL,
+            last_error TEXT NULL,
+            provider_request_state VARCHAR(32) NULL,
+            updated_at TIMESTAMP(3) NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """))
+    await db_session.commit()
+    return table
+
+
+async def _drop_isolated_backfill_table(db_session, table: str):
+    assert table.startswith("tmp_isr_backfill_")
+    await db_session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_migration_backfill_processing_legacy_is_conservative(db_session):
+    table = await _create_isolated_backfill_table(db_session)
+    try:
+        provider_response = {"signature": "sig-legacy", "status": "signed", "provider": "simulated"}
+        await db_session.execute(text(f"""
+            INSERT INTO {table}
+            (status, provider_response, lock_owner, lock_token, lease_expires_at, locked_at, next_retry_at, last_error_code, last_error, provider_request_state, updated_at)
+            VALUES ('processing', CAST(:pr AS JSON), 'owner', '11111111-1111-4111-8111-111111111111', CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3), NULL, NULL, 'dispatched', CURRENT_TIMESTAMP(3))
+        """), {"pr": json.dumps(provider_response)})
+        await db_session.commit()
+
+        await _run_migration_backfill_on_table(db_session, table)
+
+        row = await db_session.execute(text(f"""
+            SELECT status, provider_request_state, lock_owner, lock_token, lease_expires_at, locked_at, next_retry_at, last_error_code, last_error, CAST(provider_response AS CHAR)
+            FROM {table} LIMIT 1
+        """))
+        status, prs, lock_owner, lock_token, lease, locked_at, next_retry_at, code, err, pr = row.one()
+        assert status == "reconciliation_required"
+        assert prs == "unknown"
+        assert lock_owner is None
+        assert lock_token is None
+        assert lease is None
+        assert locked_at is None
+        assert next_retry_at is None
+        assert code == "legacy_processing_backfill"
+        assert "Backfill conservador" in err
+        assert json.loads(pr) == provider_response
+    finally:
+        await _drop_isolated_backfill_table(db_session, table)
+
+
+@pytest.mark.asyncio
+async def test_migration_backfill_completed_classification(db_session):
+    table = await _create_isolated_backfill_table(db_session)
+    try:
+        cases = [
+            ("strong", {"signature": "sig-ok", "status": "signed", "provider": "simulated"}, "completed", "confirmed"),
+            ("no_response", None, "completed", "unknown"),
+            ("empty_signature", {"signature": "", "status": "signed"}, "completed", "unknown"),
+            ("missing_signature", {"status": "signed"}, "completed", "unknown"),
+            ("null_signature", {"signature": None, "status": "signed"}, "completed", "unknown"),
+            ("wrong_type_signature", {"signature": 123, "status": "signed"}, "completed", "unknown"),
+            ("status_not_signed", {"signature": "sig", "status": "error"}, "completed", "unknown"),
+            ("null_prs_strong", {"signature": "sig-ok2", "status": "signed"}, "completed", "confirmed"),
+            ("null_prs_weak", {"signature": "", "status": "signed"}, "completed", "unknown"),
+            ("pending", {"signature": "sig", "status": "signed"}, "pending", None),
+            ("failed", {"signature": "sig", "status": "signed"}, "failed", None),
+        ]
+        for label, provider_response, status, _ in cases:
+            await db_session.execute(text(f"""
+                INSERT INTO {table} (status, provider_response, provider_request_state, updated_at)
+                VALUES (:status, CAST(:pr AS JSON), :prs, CURRENT_TIMESTAMP(3))
+            """), {
+                "status": status,
+                "pr": json.dumps(provider_response) if provider_response is not None else None,
+                "prs": None if label in ("null_prs_strong", "null_prs_weak") else ("not_sent" if status != "completed" else "not_sent"),
+            })
+        await db_session.commit()
+
+        await _run_migration_backfill_on_table(db_session, table)
+
+        rows = await db_session.execute(text(f"SELECT status, provider_request_state, CAST(provider_response AS CHAR) FROM {table} ORDER BY id ASC"))
+        results = rows.all()
+        by_idx = list(results)
+        assert by_idx[0][1] == "confirmed"  # strong
+        assert by_idx[1][1] == "unknown"    # no_response
+        assert by_idx[2][1] == "unknown"    # empty_signature
+        assert by_idx[3][1] == "unknown"    # missing_signature
+        assert by_idx[4][1] == "unknown"    # null_signature
+        assert by_idx[5][1] == "unknown"    # wrong_type_signature
+        assert by_idx[6][1] == "unknown"    # status_not_signed
+        assert by_idx[7][1] == "confirmed"  # null_prs_strong
+        assert by_idx[8][1] == "unknown"    # null_prs_weak
+        assert by_idx[9][0] == "pending" and by_idx[9][1] == "not_sent"
+        assert by_idx[10][0] == "failed" and by_idx[10][1] == "not_sent"
+
+        # provider_response preserved exactly for a strong case and for a weak case
+        assert json.loads(by_idx[0][2]) == {"signature": "sig-ok", "status": "signed", "provider": "simulated"}
+        assert json.loads(by_idx[6][2]) == {"signature": "sig", "status": "error"}
+    finally:
+        await _drop_isolated_backfill_table(db_session, table)

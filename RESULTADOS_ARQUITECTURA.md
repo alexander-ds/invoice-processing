@@ -1,7 +1,7 @@
 # Resultados de comandos y arquitectura actual
 
-Documento generado para registrar el estado de la **Etapa 1: estructura de base de datos** y la **Etapa 2: procesamiento concurrente** del reto de procesamiento masivo de facturas.  
-Las secciones 1-4 corresponden a la Etapa 1; la sección 5 registra la Etapa 2 con su arquitectura, estrategia de concurrencia, comandos y resultados reales. No incluye FastAPI, proveedor externo de firma ni publicación en Redis.
+Documento generado para registrar el estado de **Etapa 1 (estructura de base de datos)**, **Etapa 2 (procesamiento concurrente)**, **Etapa 3a (servicio FastAPI de firma)** y **Etapa 3b (lease/fencing, consulta de estado y recuperación conservadora)** del reto de procesamiento masivo de facturas.  
+Las secciones 1-4 corresponden a la Etapa 1; la sección 5 a la Etapa 2; la sección 6 al cierre técnico de Etapa 3a/3b. No incluye publicación a Redis Streams ni workers de consumo (pendiente).
 
 ## 1. Contexto de ejecución
 
@@ -413,3 +413,73 @@ Ejecutadas en Docker/MySQL real (`invoice_processing_test`, forzado por `phpunit
 - **Firma/FastAPI**: no implementado (intencional).
 - **`lock_token` por lote**: elegido por eficiencia (un UUID por lote, menos allocations). Fencing sigue siendo seguro porque la actualización protegida exige token exacto + `processing`; la recuperación limpia token. Si se requiere trazabilidad por factura más fina, se puede cambiar a token por factura con costo mínimo adicional.
 - **Dev DB**: el smoke test sembró/despachó 2000 filas en la BD de desarrollo del contenedor; BD de pruebas permanece aislada por `phpunit.xml`.
+---
+
+## 6. Cierre t?cnico Etapa 3a / Etapa 3b
+
+Fecha de cierre t?cnico (validaci?n en entorno Docker/test): 2026-12-02.
+
+### 6.1 Resumen por etapa
+
+#### Etapa 2 ? Procesamiento concurrente (Laravel/MySQL)
+- `invoices:dispatch` con concurrencia real, lotes configurables (default 500), `--max-batches=0` para agotar pendientes.
+- Claim at?mico por lote con `SELECT ... FOR UPDATE SKIP LOCKED`, orden por `id`, sin offset.
+- Transacciones cortas: claim + update masivo `WHERE id IN (...)` + inserci?n outbox en la misma transacci?n.
+- `lock_token` UUID por lote, `locked_at`, `status=processing`, `attempts++`; fencing por `lock_token`/estado en recovery.
+- `invoices:seed-test --count=... --chunk=...` para inserci?n masiva por lotes.
+- Recovery por lock expirado conservador; sin FastAPI/Redis/firma externa/publicaci?n en Etapa 2.
+
+#### Etapa 3a ? Servicio de firma FastAPI
+- Servicio independiente `services/signing` (FastAPI + SQLAlchemy async/asyncmy), integrado en Docker Compose; MySQL/Redis en redes internas, sin publicaci?n externa.
+- Endpoint `POST /api/v1/sign-invoice`: idempotencia por `invoice_id` con `UNIQUE(invoice_id)` y `UNIQUE(idempotency_key)`, claim at?mico en DB, singleflight en memoria por instancia como optimizaci?n.
+- MySQL como autoridad cross-proceso; no transacci?n abierta durante llamada al proveedor simulado.
+- Contrato: `completed` 200; `processing`/reconciliaci?n en curso 202; misma factura + distinta `idempotency_key` 409 `idempotency_key_mismatch`.
+- Proveedor simulado con latencia/fallos controlados; no se afirma exactly-once externo sin soporte real del proveedor.
+
+#### Etapa 3b ? Lease/fencing, consulta de estado y recuperaci?n conservadora
+- Migraci?n Laravel **aditiva** creada y revisada: `2026_12_03_000001_add_lease_and_recovery_fields_to_invoice_signature_requests_table.php`. **No ejecutada**.
+- Campos de lease/fencing/estado proveedor en `invoice_signature_requests`; tabla `invoice_signature_attempts` con `UNIQUE(invoice_signature_request_id, attempt_no)`.
+- Claim con `lock_token` UUID, `lock_owner`, `lease_expires_at`; renovaci?n de lease; escrituras finales/dispatched con fencing (`lock_token + status=processing + lease vigente`).
+- `GET /api/v1/sign-invoice/{invoice_id}`: solo lectura/consulta MySQL, sin iniciar firma ni mutar estado.
+- Recuperaci?n conservadora: auto-reclamo solo `provider_request_state=not_sent` cuando aplica; `dispatched/provider_accepted/response_received/unknown` vencidos -> `reconciliation_required`, sin auto-dispatch.
+- Dispatch persistido antes de llamar proveedor; misma `provider_idempotency_key` por operaci?n l?gica.
+- Backfill conservador en migraci?n: `processing` legado -> `reconciliation_required/unknown`; `completed` confirmado solo con evidencia fuerte (`provider_response.signature` string no vac?o y `provider_response.status='signed'`); `completed` sin evidencia fuerte -> `unknown`; `provider_response` preservado.
+
+### 6.2 Resultados de pruebas
+
+| Suite | Resultado |
+|---|---:|
+| FastAPI (`invoice_processing_test`, `pytest -q`) | **22 passed** |
+| Laravel (`php artisan test`) | **27 passed, 132 assertions** |
+| **Total** | **49 pruebas** |
+
+Comandos ejecutados:
+
+```bash
+docker compose exec -T signing sh -c "cd /app && PYTHONPATH=/app DB_NAME=invoice_processing_test python -m pytest -q"
+docker compose exec -T -w /var/www/html app php artisan test
+```
+
+### 6.3 Garant?as verificadas
+
+| Garant?a | Evidencia |
+|---|---|
+| **Claim at?mico** | Claim SQL condicional con `FOR UPDATE SKIP LOCKED`/update at?mico; prueba de competencia de claims solo permite un ganador; concurrencia sin duplicados. |
+| **Lease y fencing** | `lock_token`/`lease_expires_at` validados en renew/dispatch/final write; token anterior no puede renovar ni escribir final; lease expirado rechazado para renew/final write. |
+| **Recuperaci?n conservadora** | `not_sent` vencido recuperable; `dispatched/uncertain` vencido va a `reconciliation_required` sin invocar proveedor; post-dispatch incierto no se auto-reintenta. |
+| **Idempotencia** | Misma factura + misma key reutiliza resultado persistido; misma factura + distinta key devuelve `409 idempotency_key_mismatch`; 5 requests concurrentes misma key = 1 operaci?n l?gica/1 intento. |
+| **Historial de intentos con UNIQUE** | `invoice_signature_attempts` con `UNIQUE(invoice_signature_request_id, attempt_no)`; prueba de no duplicados y prueba de enforcement real de `IntegrityError` en MySQL. |
+| **Consulta de estado sin efectos secundarios** | `GET /sign-invoice/{invoice_id}` cubierto para todos los estados relevantes; no muta DB ni inicia firma/dispatch. |
+| **Backfill conservador** | Pruebas sobre tablas auxiliares aisladas en `invoice_processing_test` validan clasificaci?n: processing legado, completed evidencia fuerte, completed sin evidencia fuerte/NULL/campos inv?lidos, preservaci?n de `provider_response`, estados no afectados intactos. |
+
+### 6.4 Riesgos residuales
+
+- **Aserci?n de estado final en crash pre-dispatch**: la prueba de crash pre-dispatch acepta `failed/not_sent` o `processing/not_sent` (seguro solo si no hubo dispatch y `provider_request_state=not_sent`). El comportamiento esperado es `failed/not_sent`; el branch amplio evita falso negativo por carrera, pero podr?a ocultar regresiones si no se mantiene la invariante de no-dispatch.
+- **SQL equivalente frente a Query Builder literal en backfill**: el caso `completed` confirmado usa el SQL raw exacto extra?do de la migraci?n (con reemplazo de nombre de tabla); los casos processing/unknown usan SQL equivalente validado por guards de texto contra la migraci?n. Riesgo bajo de drift sem?ntico; no sustituye ejecuci?n de migraci?n Laravel en DB ef?mera.
+- **Migraci?n todav?a no ejecutada**: la migraci?n Etapa 3b est? creada/revisada/lint OK, pero **no fue ejecutada** en ning?n entorno por esta validaci?n. Se requiere autorizaci?n y ejecuci?n controlada en entorno aislado antes de uso productivo.
+
+### 6.5 Pendientes
+
+- **Validaci?n de carga exacta 250k con `php -d memory_limit=32M`**: falta benchmark end-to-end solicitado (seed 250k, dispatch concurrente 3 procesos, verificaci?n sin duplicados/pending/residuales).
+- **Ejecuci?n autorizada de la migraci?n Etapa 3b en entorno aislado**: aplicar solo con autorizaci?n expl?cita; verificar esquema, backfill y rollback plan; no usar `migrate:fresh`, `truncate` ni borrados masivos.
+- **Redis Streams y workers**: todav?a no iniciados; fuera del alcance cerrado de Etapa 3b.

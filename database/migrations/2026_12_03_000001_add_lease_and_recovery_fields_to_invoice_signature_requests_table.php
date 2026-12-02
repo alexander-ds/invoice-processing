@@ -58,8 +58,11 @@ return new class extends Migration
             $table->index(['invoice_id', 'created_at'], 'isr_attempt_invoice_created_idx');
         });
 
-        // Backfill conservador: processing legado sin evidencia confiable => reconciliation_required/unknown.
-        // No se auto-reclama. provider_response se preserva intacto.
+        // Backfill conservador. Orden importante:
+        // 1) processing legado => reconciliation_required/unknown (nunca auto-reclamar).
+        // 2) completed con evidencia fuerte de ?xito => confirmed.
+        // 3) completed sin evidencia fuerte => unknown (conservador, sin tocar provider_response).
+        // provider_response se preserva intacto en todos los casos.
         DB::table('invoice_signature_requests')
             ->where('status', 'processing')
             ->update([
@@ -71,17 +74,32 @@ return new class extends Migration
                 'locked_at' => null,
                 'next_retry_at' => null,
                 'last_error_code' => 'legacy_processing_backfill',
-                'last_error' => 'Backfill conservador: processing legado sin evidencia de dispatch; requiere reconciliación',
+                'last_error' => 'Backfill conservador: processing legado sin evidencia de dispatch; requiere reconciliaci?n',
                 'updated_at' => now(),
             ]);
 
-        // Completed existentes: marcar confirmed solo si provider_response contiene evidencia de firma.
+        // Evidencia fuerte seg?n mark_completed(): provider_response.signature string no vac?a
+        // y provider_response.status == "signed". JSON_TYPE/JSON_EXTRACT/JSON_UNQUOTE compatibles con MySQL 8.4.
+        DB::statement(<<<'SQL'
+            UPDATE invoice_signature_requests
+            SET provider_request_state = 'confirmed',
+                updated_at = CURRENT_TIMESTAMP(3)
+            WHERE status = 'completed'
+              AND provider_response IS NOT NULL
+              AND JSON_TYPE(JSON_EXTRACT(provider_response, '$.signature')) = 'STRING'
+              AND JSON_UNQUOTE(JSON_EXTRACT(provider_response, '$.signature')) <> ''
+              AND JSON_UNQUOTE(JSON_EXTRACT(provider_response, '$.status')) = 'signed'
+        SQL);
+
+        // Cualquier completed sin evidencia fuerte queda unknown (conservador).
         DB::table('invoice_signature_requests')
             ->where('status', 'completed')
-            ->whereNotNull('provider_response')
+            ->whereRaw("(provider_request_state IS NULL OR provider_request_state <> 'confirmed')")
             ->update([
-                'provider_request_state' => 'confirmed',
-                'provider_idempotency_key' => DB::raw('provider_idempotency_key'),
+                'provider_request_state' => 'unknown',
+                'last_error_code' => DB::raw("COALESCE(last_error_code, 'legacy_completed_unverified')"),
+                'last_error' => DB::raw("COALESCE(last_error, 'Backfill conservador: completed legado sin evidencia fuerte de firma; requiere verificaci?n')"),
+                'updated_at' => now(),
             ]);
     }
 
