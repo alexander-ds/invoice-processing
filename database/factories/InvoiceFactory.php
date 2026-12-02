@@ -6,7 +6,6 @@ namespace Database\Factories;
 
 use App\Models\Invoice;
 use Illuminate\Database\Eloquent\Factories\Factory;
-use Illuminate\Support\Str;
 
 /**
  * @extends Factory<Invoice>
@@ -21,23 +20,31 @@ final class InvoiceFactory extends Factory
     public function definition(): array
     {
         return [
-            'external_id' => (string) Str::uuid(),
-            'source' => 'sandbox',
-            'invoice_number' => 'INV-'.Str::upper(Str::substr((string) Str::uuid(), 0, 12)),
-            'issued_at' => now(),
-            'total_amount' => 125.50,
-            'currency' => 'USD',
+            'invoice_number' => 'INV-'.fake()->unique()->numerify('##########'),
             'status' => Invoice::STATUS_PENDING,
+            'locked_at' => null,
+            'lock_token' => null,
             'attempts' => 0,
-            'payload' => ['source' => 'sandbox'],
+            'processed_at' => null,
+            'signed_at' => null,
         ];
     }
 
-    public function dispatched(): self
+    public function processing(): self
     {
         return $this->state(fn (): array => [
-            'status' => Invoice::STATUS_DISPATCHED,
-            'dispatched_at' => now(),
+            'status' => Invoice::STATUS_PROCESSING,
+            'locked_at' => now(),
+            'lock_token' => fake()->uuid(),
+        ]);
+    }
+
+    public function signed(): self
+    {
+        return $this->state(fn (): array => [
+            'status' => Invoice::STATUS_SIGNED,
+            'processed_at' => now(),
+            'signed_at' => now(),
         ]);
     }
 
@@ -45,7 +52,7 @@ final class InvoiceFactory extends Factory
     {
         return $this->state(fn (): array => [
             'status' => Invoice::STATUS_FAILED,
-            'last_error' => 'Error de prueba',
+            'attempts' => 1,
         ]);
     }
 }

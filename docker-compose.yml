@@ -58,6 +58,38 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  signing:
+    build:
+      context: ./services/signing
+      dockerfile: Dockerfile
+    container_name: invoices-signing
+    environment:
+      APP_ENV: local
+      LOG_LEVEL: INFO
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: ${DB_USERNAME:-invoice_user}
+      DB_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD en .env}
+      DB_NAME: ${DB_DATABASE:-invoice_processing}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - web
+      - data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
   # Los workers se activan sólo cuando se necesitan:
   #   docker compose --profile workers up -d
   worker:

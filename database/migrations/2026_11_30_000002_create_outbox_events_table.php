@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Models\OutboxEvent;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
@@ -13,19 +12,20 @@ return new class extends Migration
     {
         Schema::create('outbox_events', function (Blueprint $table): void {
             $table->id();
-            $table->uuid('event_id')->unique();
-            $table->foreignId('invoice_id')->constrained()->cascadeOnDelete();
+            $table->uuid('event_uuid')->unique();
+            $table->string('aggregate_type', 64);
+            $table->unsignedBigInteger('aggregate_id');
             $table->string('event_type', 64);
             $table->json('payload');
-            $table->string('status', 24)->default(OutboxEvent::STATUS_PENDING);
             $table->timestamp('available_at')->useCurrent();
             $table->timestamp('published_at')->nullable();
             $table->unsignedSmallInteger('attempts')->default(0);
             $table->text('last_error')->nullable();
             $table->timestamps();
 
-            $table->index(['status', 'available_at']);
-            $table->index(['invoice_id', 'status']);
+            // Eventos pendientes y disponibles: published_at IS NULL + available_at <= now()
+            $table->index(['published_at', 'available_at']);
+            $table->index(['aggregate_type', 'aggregate_id']);
         });
     }
 

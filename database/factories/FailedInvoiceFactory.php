@@ -22,12 +22,11 @@ final class FailedInvoiceFactory extends Factory
     {
         return [
             'invoice_id' => Invoice::factory(),
-            'invoice_uuid' => (string) fake()->uuid(),
-            'error_class' => 'RuntimeException',
-            'error_message' => 'Fallo de prueba',
+            'reason' => 'Provider timeout',
             'attempts' => 1,
-            'context' => ['stage' => 'dispatch'],
-            'failed_at' => now(),
+            'next_retry_at' => now()->addMinutes(5),
+            'status' => 'pending',
+            'last_error' => 'Timeout while waiting for signature provider',
         ];
     }
 }

@@ -23,7 +23,7 @@ final class MySqlConnectionTest extends TestCase
         $this->assertCount(1, $rows);
         $this->assertSame(1, (int) $rows[0]->ok);
 
-        foreach (['invoices', 'outbox_events', 'failed_invoices'] as $table) {
+        foreach (['invoices', 'outbox_events', 'failed_invoices', 'invoice_signature_requests'] as $table) {
             $this->assertTrue(Schema::hasTable($table), sprintf('Falta la tabla %s', $table));
         }
     }

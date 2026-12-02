@@ -7,14 +7,16 @@ namespace App\Console\Commands;
 use App\Exceptions\Invoices\InvoiceProcessingException;
 use App\Services\Invoices\InvoiceDispatchService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 final class InvoicesDispatchCommand extends Command
 {
     protected $signature = 'invoices:dispatch
                             {--batch= : Número de facturas por lote}
-                            {--max-batches=1 : Máximo de lotes por ejecución; 0 = hasta agotar pendientes}';
+                            {--max-batches=0 : Máximo de lotes por ejecución; 0 = hasta agotar pendientes}';
 
-    protected $description = 'Prepara facturas pendientes y publica eventos en el outbox (sin procesamiento externo).';
+    protected $description = 'Reclama facturas pendientes y registra eventos en outbox usando SKIP LOCKED.';
 
     public function handle(InvoiceDispatchService $service): int
     {
@@ -28,28 +30,53 @@ final class InvoicesDispatchCommand extends Command
         }
 
         $maxBatches = max(0, (int) $this->option('max-batches'));
-        $total = 0;
-        $batches = 0;
 
         try {
-            do {
-                $processed = $service->dispatchBatch($batch);
-                $batches++;
-                $total += $processed;
-
-                $this->line(sprintf('Lote %d: %d factura(s) preparada(s).', $batches, $processed));
-
-                if ($processed === 0 || ($maxBatches > 0 && $batches >= $maxBatches)) {
-                    break;
-                }
-            } while (true);
+            $result = $service->dispatchAll($batch, $maxBatches);
         } catch (InvoiceProcessingException $exception) {
-            $this->error($exception->getMessage());
+            $context = [
+                'exception' => $exception::class,
+                'batch' => $batch,
+                'max_batches' => $maxBatches,
+                'message' => $exception->getMessage(),
+            ];
+            Log::error('invoices:dispatch failed', $context);
+            $this->error(sprintf('[%s] %s', $exception::class, $exception->getMessage()));
+
+            return self::FAILURE;
+        } catch (Throwable $exception) {
+            $context = [
+                'exception' => $exception::class,
+                'batch' => $batch,
+                'max_batches' => $maxBatches,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+            ];
+            Log::error('invoices:dispatch unexpected failure', $context);
+            $this->error(sprintf(
+                '[%s] %s en %s:%d',
+                $exception::class,
+                $exception->getMessage(),
+                $exception->getFile(),
+                $exception->getLine()
+            ));
 
             return self::FAILURE;
         }
 
-        $this->info(sprintf('Total preparado: %d factura(s) en %d lote(s).', $total, $batches));
+        $this->line(sprintf('Facturas reclamadas: %d', $result['claimed']));
+        $this->line(sprintf('Lotes procesados: %d', $result['batches']));
+        $this->line(sprintf('Eventos insertados: %d', $result['events_inserted']));
+        $this->line(sprintf('Reintentos por vacío: %d', $result['empty_claim_retries']));
+        $this->line(sprintf('Tiempo total (ms): %.2f', $result['elapsed_ms']));
+        $this->line(sprintf('Memoria pico (bytes): %d', $result['peak_memory_bytes']));
+
+        $this->info(sprintf(
+            'Despacho completado: %d factura(s) en %d lote(s).',
+            $result['claimed'],
+            $result['batches']
+        ));
 
         return self::SUCCESS;
     }

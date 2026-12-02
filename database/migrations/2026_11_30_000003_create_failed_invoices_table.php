@@ -12,18 +12,15 @@ return new class extends Migration
     {
         Schema::create('failed_invoices', function (Blueprint $table): void {
             $table->id();
-            $table->foreignId('invoice_id')->constrained()->cascadeOnDelete();
-            $table->uuid('invoice_uuid');
-            $table->string('error_class', 255);
-            $table->text('error_message');
+            $table->foreignId('invoice_id')->unique()->constrained()->cascadeOnDelete();
+            $table->text('reason');
             $table->unsignedSmallInteger('attempts')->default(0);
-            $table->json('context')->nullable();
-            $table->timestamp('failed_at')->useCurrent();
-            $table->timestamp('resolved_at')->nullable();
+            $table->timestamp('next_retry_at')->nullable();
+            $table->string('status', 24)->default('pending');
+            $table->text('last_error')->nullable();
             $table->timestamps();
 
-            $table->index('invoice_uuid');
-            $table->index(['invoice_id', 'resolved_at']);
+            $table->index(['status', 'next_retry_at']);
         });
     }
 

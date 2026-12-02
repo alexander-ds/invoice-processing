@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Invoices;
 
+use App\Models\FailedInvoice;
 use App\Models\Invoice;
+use App\Models\InvoiceSignatureRequest;
+use App\Models\OutboxEvent;
 use DateTimeInterface;
-use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -14,42 +16,33 @@ final class InvoiceModelTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_invoice_persists_with_casts_and_status_scopes(): void
+    public function test_invoice_persists_with_casts_and_relations(): void
     {
         $invoice = Invoice::factory()->create([
             'status' => Invoice::STATUS_PENDING,
+            'locked_at' => now(),
         ]);
 
         $this->assertDatabaseHas('invoices', [
             'id' => $invoice->id,
-            'external_id' => $invoice->external_id,
+            'invoice_number' => $invoice->invoice_number,
             'status' => Invoice::STATUS_PENDING,
         ]);
 
         $invoice->refresh();
 
-        $this->assertInstanceOf(DateTimeInterface::class, $invoice->issued_at);
-        $this->assertIsArray($invoice->payload);
-        $this->assertSame('125.50', $invoice->total_amount);
-        $this->assertTrue(Invoice::pending()->whereKey($invoice->id)->exists());
+        $this->assertInstanceOf(DateTimeInterface::class, $invoice->locked_at);
+        $this->assertSame(0, $invoice->attempts);
 
-        $invoice->update([
-            'status' => Invoice::STATUS_DISPATCHED,
-            'dispatched_at' => now(),
+        FailedInvoice::factory()->create(['invoice_id' => $invoice->id]);
+        InvoiceSignatureRequest::factory()->create(['invoice_id' => $invoice->id]);
+        OutboxEvent::factory()->create([
+            'aggregate_type' => 'invoice',
+            'aggregate_id' => $invoice->id,
         ]);
 
-        $this->assertTrue(Invoice::dispatched()->whereKey($invoice->id)->exists());
-        $this->assertFalse(Invoice::pending()->whereKey($invoice->id)->exists());
-    }
-
-    public function test_external_id_is_unique(): void
-    {
-        $externalId = '11111111-1111-4111-8111-111111111111';
-
-        Invoice::factory()->create(['external_id' => $externalId]);
-
-        $this->expectException(QueryException::class);
-
-        Invoice::factory()->create(['external_id' => $externalId]);
+        $this->assertTrue($invoice->failedInvoice()->exists());
+        $this->assertTrue($invoice->signatureRequest()->exists());
+        $this->assertSame(1, $invoice->outboxEvents()->count());
     }
 }

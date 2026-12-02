@@ -4,55 +4,75 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Invoices;
 
-use App\Exceptions\Invoices\InvoiceRecoveryException;
-use App\Models\FailedInvoice;
 use App\Models\Invoice;
 use App\Services\Invoices\InvoiceRecoveryService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 final class InvoiceRecoveryServiceTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_recovers_failed_invoice_and_resolves_failure(): void
+    public function test_recovers_only_expired_processing_invoices(): void
     {
-        $invoice = Invoice::factory()->failed()->create(['attempts' => 1]);
+        config()->set('invoices.recovery.lock_timeout_seconds', 60);
 
-        $failure = FailedInvoice::factory()->create([
-            'invoice_id' => $invoice->id,
-            'invoice_uuid' => $invoice->external_id,
+        $expired = Invoice::factory()->create([
+            'status' => Invoice::STATUS_PROCESSING,
+            'locked_at' => now()->subSeconds(120),
+            'lock_token' => (string) Str::uuid(),
+            'attempts' => 1,
+        ]);
+        $active = Invoice::factory()->create([
+            'status' => Invoice::STATUS_PROCESSING,
+            'locked_at' => now()->subSeconds(10),
+            'lock_token' => (string) Str::uuid(),
+            'attempts' => 1,
+        ]);
+        $signed = Invoice::factory()->create([
+            'status' => Invoice::STATUS_SIGNED,
+            'locked_at' => now()->subSeconds(120),
+            'lock_token' => (string) Str::uuid(),
+            'processed_at' => now(),
+            'signed_at' => now(),
         ]);
 
-        $this->service()->recover($invoice->id);
+        $service = app(InvoiceRecoveryService::class);
+        $result = $service->recoverExpiredAll(100);
 
-        $this->assertSame(Invoice::STATUS_PENDING, $invoice->refresh()->status);
-        $this->assertNull($invoice->last_error);
-        $this->assertNotNull($failure->refresh()->resolved_at);
+        $this->assertSame(1, $result['recovered']);
+
+        $expired->refresh();
+        $active->refresh();
+        $signed->refresh();
+
+        $this->assertSame(Invoice::STATUS_PENDING, $expired->status);
+        $this->assertNull($expired->locked_at);
+        $this->assertNull($expired->lock_token);
+        $this->assertSame(Invoice::STATUS_PROCESSING, $active->status);
+        $this->assertSame(Invoice::STATUS_SIGNED, $signed->status);
     }
 
-    public function test_recovery_is_idempotent_when_invoice_is_already_pending(): void
+    public function test_old_lock_token_cannot_modify_reclaimed_invoice(): void
     {
-        $invoice = Invoice::factory()->create(['status' => Invoice::STATUS_PENDING]);
-
-        $this->service()->recover($invoice->id);
-
-        $this->assertSame(Invoice::STATUS_PENDING, $invoice->refresh()->status);
-    }
-
-    public function test_recovery_rejects_invoice_over_max_attempts(): void
-    {
-        $invoice = Invoice::factory()->failed()->create([
-            'attempts' => (int) config('invoices.recovery.max_attempts', 5),
+        $invoice = Invoice::factory()->create([
+            'status' => Invoice::STATUS_PROCESSING,
+            'locked_at' => now(),
+            'lock_token' => 'old-token',
         ]);
 
-        $this->expectException(InvoiceRecoveryException::class);
+        $invoice->update([
+            'status' => Invoice::STATUS_PROCESSING,
+            'lock_token' => 'new-token',
+            'locked_at' => now(),
+        ]);
 
-        $this->service()->recover($invoice->id);
-    }
+        $service = app(InvoiceRecoveryService::class);
+        $affected = $service->guardedUpdate($invoice->id, 'old-token', ['status' => Invoice::STATUS_SIGNED]);
 
-    private function service(): InvoiceRecoveryService
-    {
-        return $this->app->make(InvoiceRecoveryService::class);
+        $this->assertSame(0, $affected);
+        $this->assertSame(Invoice::STATUS_PROCESSING, $invoice->fresh()->status);
+        $this->assertSame('new-token', $invoice->fresh()->lock_token);
     }
 }
